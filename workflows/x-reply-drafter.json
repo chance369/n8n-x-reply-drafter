@@ -1,0 +1,553 @@
+{
+  "name": "X reply drafter (Apify + Claude Haiku scoring + Claude Sonnet drafts)",
+  "nodes": [
+    {
+      "id": "node-7am-and-2pm-pt",
+      "name": "7am and 2pm PT",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        0,
+        96
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "triggerAtHour": 15
+            },
+            {
+              "triggerAtHour": 22
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "node-read-account-list",
+      "name": "Read Account List",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        224,
+        0
+      ],
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Account List"
+        },
+        "filtersUI": {
+          "values": [
+            {
+              "lookupColumn": "Active",
+              "lookupValue": "TRUE"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "YOUR_GOOGLE_SHEETS_OAUTH2",
+          "name": "YOUR_GOOGLE_SHEETS_OAUTH2"
+        }
+      }
+    },
+    {
+      "id": "node-build-apify-input",
+      "name": "Build Apify Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        448,
+        96
+      ],
+      "parameters": {
+        "jsCode": "const accounts = $('Read Account List').all().map(i => i.json);\nconst twitterHandles = accounts\n  .filter(a => a.Active === 'TRUE' || a.Active === true)\n  .map(a => a.Handle)\n  .filter(Boolean);\n\nconst tierMap = {};\naccounts.forEach(a => { if (a.Handle) tierMap[a.Handle.toLowerCase()] = a.Tier; });\n\nconst loggedUrls = new Set(\n  $('Read Reply Queue').all()\n    .map(i => (i.json['Post URL'] || '').trim())\n    .filter(Boolean)\n);\n\nconst now = new Date();\nconst start = new Date(now.getTime() - 13 * 60 * 60 * 1000);\nconst fmt = d => d.toISOString().split('T')[0];\n\nreturn [{ json: {\n  twitterHandles,\n  tierMap,\n  loggedUrls: [...loggedUrls],\n  accountCount: twitterHandles.length,\n  startDate: fmt(start),\n  endDate: fmt(now)\n} }];"
+      }
+    },
+    {
+      "id": "node-apify-twitter-scraper",
+      "name": "Apify Twitter Scraper",
+      "type": "@apify/n8n-nodes-apify.apify",
+      "typeVersion": 1,
+      "position": [
+        672,
+        96
+      ],
+      "parameters": {
+        "resource": "Actors",
+        "operation": "Run actor and get dataset",
+        "actorId": "apidojo~twitter-profile-scraper",
+        "body": "={\n  \"twitterHandles\": {{ $json.twitterHandles }},\n  \"start\": \"{{ $json.startDate }}\",\n  \"end\": \"{{ $json.endDate }}\",\n  \"includeNativeRetweets\": false,\n  \"getReplies\": false,\n  \"getAboutData\": false,\n  \"onlyImages\": false,\n  \"minReplyCount\": 0,\n  \"maxItems\": 500,\n  \"customMapFunction\": \"(object) => { return {...object} }\"\n}",
+        "options": {}
+      }
+    },
+    {
+      "id": "node-filter-tweets",
+      "name": "Filter Tweets",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        896,
+        96
+      ],
+      "parameters": {
+        "jsCode": "const tierMap = $('Build Apify Input').first().json.tierMap;\nconst loggedUrls = new Set($('Build Apify Input').first().json.loggedUrls || []);\nconst items = $input.all();\n\nconst THIRTEEN_HOURS = 13 * 60 * 60 * 1000;\nconst now = Date.now();\n\nfunction shouldExclude(text) {\n  const lower = (text || '').toLowerCase();\n  if (/\\b(buy now|shop now|discount code|link in bio|affiliate|sponsored|use code|click here)\\b/.test(lower)) return true;\n  if (/\\b(trump|biden|democrat|republican|gop|maga|election|ballot|congress|senate)\\b/.test(lower)) return true;\n  if (/\\b(suicide|self.harm|crisis line)\\b/.test(lower)) return true;\n  return false;\n}\n\nconst filtered = [];\nfor (const item of items) {\n  const t = item.json;\n  const text = t.text || '';\n  if (!text) continue;\n  if (text.startsWith('RT @')) continue;\n  if (text.startsWith('@')) continue;\n\n  const created = t.createdAt || t.created_at || '';\n  if (created) {\n    const age = now - new Date(created).getTime();\n    if (isNaN(age) || age > THIRTEEN_HOURS) continue;\n  }\n\n  if (shouldExclude(text)) continue;\n\n  const handle = (t['author.userName'] || (t.author && t.author.userName) || '').toLowerCase().replace('@', '');\n  if (!handle) continue;\n\n  const tier = tierMap[handle] || null;\n  if (!tier || !['Gold', 'Tier1'].includes(tier)) continue;\n\n  const tweetUrl = t.url || '';\n  if (tweetUrl && loggedUrls.has(tweetUrl.trim())) continue;\n\n  filtered.push({\n    handle,\n    tier,\n    text: text.substring(0, 500),\n    tweetUrl,\n    replyCount: t.replyCount || 0,\n    likeCount: t.likeCount || 0,\n    viewCount: t.viewCount || 0\n  });\n}\n\nreturn filtered.map(t => ({ json: t }));"
+      }
+    },
+    {
+      "id": "node-claude-haiku-score",
+      "name": "Claude Haiku Score",
+      "type": "@n8n/n8n-nodes-langchain.anthropic",
+      "typeVersion": 1,
+      "position": [
+        1120,
+        96
+      ],
+      "parameters": {
+        "resource": "text",
+        "operation": "message",
+        "modelId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "claude-haiku-4-5-20251001",
+          "cachedResultName": "claude-haiku-4-5-20251001"
+        },
+        "messages": {
+          "values": [
+            {
+              "role": "user",
+              "content": "=Score this post as a reply opportunity for <<AUTHOR_HANDLE>> (<<AUTHOR_ROLE_ONE_LINE>>).\n\nANCHORS: <<ANCHOR_1>> | <<ANCHOR_2>> | <<ANCHOR_3>>\n\nSIGNALS (each 0-10): anchor_alignment, conversation_density, audience_context, gap, mismatch\nSCORE = anchor(25%) + conversation(20%) + audience(20%) + gap(20%) + mismatch(15%)\n\nREPLY TYPES: Compression | Reframe | Mechanism | None\nPOSITIONING RISK: true only if the account is on your \"avoid direct contrast\" list (<<RISK_ACCOUNTS>>)\n\nPOST: @{{ $json.handle }} ({{ $json.tier }}) - {{ $json.text }}\nReplies: {{ $json.replyCount }} | Likes: {{ $json.likeCount }}\n\nReturn ONLY valid JSON:\n{\"relevance_score\":0,\"anchor\":\"Anchor1|Anchor2|Anchor3|None\",\"reply_type\":\"Compression|Reframe|Mechanism|None\",\"primary_signal\":\"gap|mismatch|conversation_density|audience_context|anchor_direct|none\",\"positioning_risk\":false,\"reason\":\"one sentence\"}"
+            }
+          ]
+        },
+        "options": {
+          "maxTokens": 250,
+          "temperature": 0.1
+        }
+      },
+      "credentials": {
+        "anthropicApi": {
+          "id": "YOUR_ANTHROPIC_API",
+          "name": "YOUR_ANTHROPIC_API"
+        }
+      }
+    },
+    {
+      "id": "node-parse-score-threshold",
+      "name": "Parse Score + Threshold",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1344,
+        96
+      ],
+      "parameters": {
+        "jsCode": "const claudeResp = $json;\nconst tweet = $('Filter Tweets').item.json;\n\nconst scoreText = claudeResp.text || (((claudeResp.content || []).find(b => b.type === 'text') || {}).text) || '{}';\n\nlet scoring = {};\ntry {\n  const match = scoreText.match(/\\{[\\s\\S]*\\}/);\n  scoring = match ? JSON.parse(match[0]) : {};\n} catch(e) {\n  scoring = { relevance_score: 0, reply_type: 'None', anchor: 'None', primary_signal: 'none', positioning_risk: false, reason: 'parse error' };\n}\n\nconst score = Number(scoring.relevance_score) || 0;\nconst replyType = scoring.reply_type || 'None';\nconst posRisk = scoring.positioning_risk === true || scoring.positioning_risk === 'true';\n\nif (replyType === 'None') return [];\nif (posRisk && score < 8) return [];\nif (score < 6) return [];\n\nreturn [{ json: { ...tweet, score, anchor: scoring.anchor || 'None', replyType, primarySignal: scoring.primary_signal || 'none', positioningRisk: posRisk, scoreReason: scoring.reason || '' } }];"
+      }
+    },
+    {
+      "id": "node-claude-sonnet-draft",
+      "name": "Claude Sonnet Draft",
+      "type": "@n8n/n8n-nodes-langchain.anthropic",
+      "typeVersion": 1,
+      "position": [
+        1568,
+        96
+      ],
+      "parameters": {
+        "resource": "text",
+        "operation": "message",
+        "modelId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "claude-sonnet-4-6",
+          "cachedResultName": "claude-sonnet-4-6"
+        },
+        "messages": {
+          "values": [
+            {
+              "role": "user",
+              "content": "=Draft a {{ $json.replyType }} reply for <<AUTHOR_HANDLE>>.\n\nPOST: {{ $json.text }}\nACCOUNT: @{{ $json.handle }} ({{ $json.tier }})\nANCHOR: {{ $json.anchor }}\nSIGNAL: {{ $json.primarySignal }}\n{{ $json.positioningRisk ? 'POSITIONING RISK: true - Mechanism ONLY. No Compression or Reframe.' : '' }}\n\nREPLY TYPES:\n- Compression: distill a long idea into a short precise principle\n- Reframe: this is not [symptom], it is [system]\n- Mechanism: name the causal chain in 1-2 declarative lines\n\nVOICE: <<VOICE_RULES>>\n\nTARGET: under 220 characters, hard limit 280. No hashtags, no emojis.\n\nReturn ONLY the reply text."
+            }
+          ]
+        },
+        "options": {
+          "maxTokens": 150,
+          "temperature": 0.7
+        }
+      },
+      "credentials": {
+        "anthropicApi": {
+          "id": "YOUR_ANTHROPIC_API",
+          "name": "YOUR_ANTHROPIC_API"
+        }
+      }
+    },
+    {
+      "id": "node-format-row-email-block",
+      "name": "Format Row + Email Block",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1792,
+        96
+      ],
+      "parameters": {
+        "jsCode": "const claudeResp = $json;\nconst tweet = $('Parse Score + Threshold').item.json;\n\nconst draft = (claudeResp.text || '').trim() || '[Draft failed]';\n\nconst now = new Date();\nconst runDate = now.toLocaleDateString('en-US', { month: '2-digit', day: '2-digit', year: 'numeric' });\nconst runTime = now.toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour: '2-digit', minute: '2-digit', hour12: true });\n\nconst riskBadge = tweet.positioningRisk ? ' &nbsp;·&nbsp; <strong style=\"color:red;\">⚠ RISK</strong>' : '';\nconst safeText = (tweet.text || '').replace(/</g, '&lt;').replace(/>/g, '&gt;').substring(0, 280);\nconst safeDraft = draft.replace(/</g, '&lt;').replace(/>/g, '&gt;');\n\nconst emailBlock = '<div style=\"margin:20px 0;padding:16px;border-left:3px solid #333;background:#fafafa;\"><p style=\"font-size:11px;color:#888;margin:0 0 8px;\">[' + tweet.tier + '] @' + tweet.handle + ' &nbsp;·&nbsp; Score: ' + tweet.score + '/10 &nbsp;·&nbsp; ' + tweet.replyType + ' &nbsp;·&nbsp; ' + tweet.primarySignal + riskBadge + '</p><p style=\"font-size:14px;color:#444;margin:0 0 12px;font-style:italic;\">&ldquo;' + safeText + '&rdquo;</p><p style=\"font-size:15px;font-weight:bold;color:#111;margin:0 0 8px;\">DRAFT: ' + safeDraft + '</p><p style=\"font-size:11px;color:#888;margin:0;\">' + draft.length + ' chars &nbsp;·&nbsp; <a href=\"' + tweet.tweetUrl + '\" style=\"color:#555;\">View tweet</a></p></div><hr style=\"border:1px solid #eee;\">';\n\nreturn [{ json: { runDate, runTime, handle: tweet.handle, tier: tweet.tier, postUrl: tweet.tweetUrl, postText: tweet.text, score: tweet.score, anchor: tweet.anchor, replyType: tweet.replyType, primarySignal: tweet.primarySignal, positioningRisk: tweet.positioningRisk ? 'YES' : 'NO', draft, status: 'Pending', charCount: draft.length, emailBlock } }];"
+      }
+    },
+    {
+      "id": "node-log-to-reply-queue",
+      "name": "Log to Reply Queue",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        2016,
+        0
+      ],
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Reply Queue"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Run Date": "={{ $json.runDate }}",
+            "Run Time": "={{ $json.runTime }}",
+            "Handle": "={{ $json.handle }}",
+            "Tier": "={{ $json.tier }}",
+            "Post URL": "={{ $json.postUrl }}",
+            "Post Text": "={{ $json.postText }}",
+            "Score": "={{ $json.score }}",
+            "Anchor": "={{ $json.anchor }}",
+            "Reply Type": "={{ $json.replyType }}",
+            "Primary Signal": "={{ $json.primarySignal }}",
+            "Positioning Risk": "={{ $json.positioningRisk }}",
+            "Draft Reply": "={{ $json.draft }}",
+            "Status": "Pending",
+            "Char Count": "={{ $json.charCount }}"
+          }
+        },
+        "options": {}
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "YOUR_GOOGLE_SHEETS_OAUTH2",
+          "name": "YOUR_GOOGLE_SHEETS_OAUTH2"
+        }
+      }
+    },
+    {
+      "id": "node-read-reply-queue",
+      "name": "Read Reply Queue",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        224,
+        192
+      ],
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Reply Queue"
+        },
+        "options": {}
+      },
+      "executeOnce": true,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "YOUR_GOOGLE_SHEETS_OAUTH2",
+          "name": "YOUR_GOOGLE_SHEETS_OAUTH2"
+        }
+      }
+    },
+    {
+      "id": "node-aggregate-posts",
+      "name": "Aggregate Posts",
+      "type": "n8n-nodes-base.aggregate",
+      "typeVersion": 1,
+      "position": [
+        2016,
+        192
+      ],
+      "parameters": {
+        "aggregate": "aggregateAllItemData",
+        "destinationFieldName": "posts",
+        "options": {}
+      }
+    },
+    {
+      "id": "node-build-email-html",
+      "name": "Build Email HTML",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2240,
+        192
+      ],
+      "parameters": {
+        "jsCode": "const allItems = $input.all();\nconst posts = allItems.map(i => i.json.posts || i.json).flat().filter(p => p && p.handle);\nconst count = posts.length;\n\nif (count === 0) {\n  return [{ json: { html: '', subject: 'X Reply Queue — 0 posts', count: 0 } }];\n}\n\nconst now = new Date();\nconst runDate = posts[0].runDate || now.toLocaleDateString('en-US');\nconst runTime = posts[0].runTime || now.toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour: '2-digit', minute: '2-digit', hour12: true });\nconst blocks = posts.map(p => p.emailBlock || '').join('\\n');\nconst html = '<div style=\"font-family:Georgia,serif;max-width:640px;color:#1a1a1a;padding:24px;\"><p style=\"font-size:13px;color:#666;margin:0 0 16px;\">' + runDate + ' &nbsp;·&nbsp; ' + runTime + ' PT &nbsp;|&nbsp; accounts scanned &nbsp;|&nbsp; ' + count + ' qualifying post' + (count !== 1 ? 's' : '') + '</p><hr style=\"border:1px solid #e0e0e0;margin:0 0 8px;\">' + blocks + '<p style=\"font-size:11px;color:#aaa;margin:24px 0 0;\">X Reply Queue &nbsp;·&nbsp; YOUR_N8N_INSTANCE</p></div>';\n\nreturn [{ json: { html, count, subject: 'X Reply Queue — ' + count + ' post' + (count !== 1 ? 's' : '') + ' — ' + runDate + ' ' + runTime } }];"
+      }
+    },
+    {
+      "id": "node-any-qualifying-posts",
+      "name": "Any Qualifying Posts?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2464,
+        192
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.count }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "node-send-digest-email",
+      "name": "Send Digest Email",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        2688,
+        96
+      ],
+      "parameters": {
+        "operation": "send",
+        "sendTo": "YOUR_EMAIL",
+        "subject": "={{ $json.subject }}",
+        "message": "={{ $json.html }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "YOUR_GMAIL_OAUTH2",
+          "name": "YOUR_GMAIL_OAUTH2"
+        }
+      }
+    },
+    {
+      "id": "node-no-posts-today",
+      "name": "No Posts Today",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        2688,
+        288
+      ],
+      "parameters": {}
+    }
+  ],
+  "connections": {
+    "7am and 2pm PT": {
+      "main": [
+        [
+          {
+            "node": "Read Account List",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Read Reply Queue",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Account List": {
+      "main": [
+        [
+          {
+            "node": "Build Apify Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Apify Input": {
+      "main": [
+        [
+          {
+            "node": "Apify Twitter Scraper",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apify Twitter Scraper": {
+      "main": [
+        [
+          {
+            "node": "Filter Tweets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter Tweets": {
+      "main": [
+        [
+          {
+            "node": "Claude Haiku Score",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claude Haiku Score": {
+      "main": [
+        [
+          {
+            "node": "Parse Score + Threshold",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Score + Threshold": {
+      "main": [
+        [
+          {
+            "node": "Claude Sonnet Draft",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claude Sonnet Draft": {
+      "main": [
+        [
+          {
+            "node": "Format Row + Email Block",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Row + Email Block": {
+      "main": [
+        [
+          {
+            "node": "Log to Reply Queue",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Aggregate Posts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Reply Queue": {
+      "main": [
+        [
+          {
+            "node": "Build Apify Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Aggregate Posts": {
+      "main": [
+        [
+          {
+            "node": "Build Email HTML",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Email HTML": {
+      "main": [
+        [
+          {
+            "node": "Any Qualifying Posts?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Any Qualifying Posts?": {
+      "main": [
+        [
+          {
+            "node": "Send Digest Email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No Posts Today",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": [],
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}
